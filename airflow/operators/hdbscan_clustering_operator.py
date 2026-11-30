@@ -17,24 +17,27 @@ logger = logging.getLogger(__name__)
 class HDBSCANEarthquakeClusterer:
     RISK_THRESHOLDS = {
         'LOW': {
-            'description': 'Low seismic activity',
-            'score_max': 2.0
+            'description': 'Low seismic activity (M_eff < 4.5)',
+            'score_max': 4.5
         },
         'MEDIUM': {
-            'description': 'Moderate seismic activity',
-            'score_min': 2.0,
-            'score_max': 4.0
+            'description': 'Moderate seismic activity (4.5 <= M_eff < 4.8)',
+            'score_min': 4.5,
+            'score_max': 4.8
         },
         'HIGH': {
-            'description': 'High seismic activity',
-            'score_min': 4.0,
-            'score_max': 6.5
+            'description': 'High seismic activity (4.8 <= M_eff < 5.2)',
+            'score_min': 4.8,
+            'score_max': 5.2
         },
         'VERY_HIGH': {
-            'description': 'Very high seismic activity',
-            'score_min': 6.5
+            'description': 'Very high seismic activity (M_eff >= 5.2)',
+            'score_min': 5.2
         }
     }
+
+    DEPTH_ADJUSTMENT = {'shallow': 0.2, 'intermediate': 0.0, 'deep': -0.2}
+    MAX_CLUSTER_ADJUSTMENT = 0.2
 
     RING_OF_FIRE_ZONES = [
         'Indonesia-Philippines Arc',
@@ -52,7 +55,10 @@ class HDBSCANEarthquakeClusterer:
         postgres_db: str = 'seismo_sphere',
         dbscan_eps: float = 0.5,
         dbscan_min_samples: int = 5,
-        hdbscan_min_cluster_size: int = 10,
+        hdbscan_min_cluster_size: Optional[int] = None,
+        hdbscan_min_samples: Optional[int] = None,
+        hdbscan_param_grid: Optional[Dict[str, List[int]]] = None,
+        max_noise_ratio: float = 0.35,
         srid: int = 4326,
         batch_size: int = 1000
     ):
@@ -67,29 +73,37 @@ class HDBSCANEarthquakeClusterer:
         self.dbscan_eps = dbscan_eps
         self.dbscan_min_samples = dbscan_min_samples
         self.hdbscan_min_cluster_size = hdbscan_min_cluster_size
+        self.hdbscan_min_samples = hdbscan_min_samples
+        self.hdbscan_param_grid = hdbscan_param_grid or {
+            'min_cluster_size': [25, 30, 35, 40],
+            'min_samples': [25, 30],
+        }
+        self.max_noise_ratio = max_noise_ratio
         self.srid = srid
         self.batch_size = batch_size
         self.feature_columns = ['latitude', 'longitude', 'magnitude', 'depth']
-        
-        self.feature_scaling = {
-            'latitude': 111.0,
-            'longitude': 111.0,
-            'magnitude': 1.0,
-            'depth': 1.0
-        }
-        
+
         self.raw_data = None
         self.features_df = None
-        self.features_scaled = None
+        self.features_scaled = None        
+        self.features_hypocenter = None    
         self.dbscan_labels = None
         self.hdbscan_labels = None
+        self.hdbscan_probs = None
+        self.border_labels = None
+        self.hdbscan_dbcv = None
+        self.hdbscan_tuning_results: List[Dict] = []
+        self.scope_stats: Dict = {}
         self.scaler = None
-        self.conn = None  
-        
+        self.conn = None
+
         logger.info(f"Earthquake Clusterer initialized")
         logger.info(f"  PostgreSQL: {postgres_host}/{postgres_db}")
         logger.info(f"  DBSCAN: eps={dbscan_eps}, min_samples={dbscan_min_samples}")
-        logger.info(f"  HDBSCAN: min_cluster_size={hdbscan_min_cluster_size}")
+        if hdbscan_min_cluster_size and hdbscan_min_samples:
+            logger.info(f"  HDBSCAN: min_cluster_size={hdbscan_min_cluster_size}, min_samples={hdbscan_min_samples} (fixed)")
+        else:
+            logger.info(f"  HDBSCAN: auto-tuned over {self.hdbscan_param_grid}, max noise ratio={max_noise_ratio:.0%}")
         logger.info(f"  Batch size: {batch_size}")
     
     def connect_postgres(self) -> Optional[psycopg2.extensions.connection]:
@@ -109,7 +123,40 @@ class HDBSCANEarthquakeClusterer:
                 return None
             
             cur = conn.cursor()
-            
+            cur.execute("""
+                SELECT seismic_zone,
+                       COUNT(*) AS total,
+                       COUNT(*) FILTER (
+                           WHERE latitude IS NULL OR longitude IS NULL
+                              OR magnitude IS NULL OR depth IS NULL
+                       ) AS incomplete
+                FROM earthquakes
+                GROUP BY seismic_zone
+                ORDER BY total DESC
+            """)
+            zone_rows = cur.fetchall()
+            total_source = sum(r[1] for r in zone_rows)
+            in_scope = {r[0]: r[1] - r[2] for r in zone_rows if r[0] in self.RING_OF_FIRE_ZONES}
+            out_of_scope = {(r[0] or 'Unknown'): r[1] for r in zone_rows if r[0] not in self.RING_OF_FIRE_ZONES}
+            incomplete_in_scope = sum(r[2] for r in zone_rows if r[0] in self.RING_OF_FIRE_ZONES)
+            self.scope_stats = {
+                'total_source_records': int(total_source),
+                'excluded_out_of_scope': int(sum(out_of_scope.values())),
+                'excluded_incomplete': int(incomplete_in_scope),
+                'excluded_by_zone': {k: int(v) for k, v in out_of_scope.items()},
+                'included_by_zone': {z: int(in_scope.get(z, 0)) for z in self.RING_OF_FIRE_ZONES},
+            }
+
+            logger.info(f"  Source table 'earthquakes': {total_source:,} records")
+            logger.info(f"  Included (Ring of Fire zones):")
+            for zone, count in self.scope_stats['included_by_zone'].items():
+                logger.info(f"    + {zone:28s} {count:6,}")
+            logger.info(f"  Excluded (outside Ring of Fire scope):")
+            for zone, count in out_of_scope.items():
+                logger.info(f"    - {zone:28s} {count:6,}")
+            if incomplete_in_scope:
+                logger.info(f"  Excluded (missing lat/lon/mag/depth): {incomplete_in_scope:,}")
+
             query = """
                 SELECT
                     id,
@@ -158,6 +205,17 @@ class HDBSCANEarthquakeClusterer:
             if conn:
                 conn.close()
     
+    @staticmethod
+    def to_hypocenter_km(latitude: np.ndarray, longitude: np.ndarray, depth: np.ndarray) -> np.ndarray:
+        lat = np.radians(latitude)
+        lon = np.radians(longitude)
+        radius = 6371.0 - depth
+        return np.column_stack([
+            radius * np.cos(lat) * np.cos(lon),
+            radius * np.cos(lat) * np.sin(lon),
+            radius * np.sin(lat),
+        ]).astype(np.float64)
+
     def prepare_features(self) -> bool:
         try:
             logger.info(f"Preparing features for clustering...")
@@ -181,10 +239,15 @@ class HDBSCANEarthquakeClusterer:
             self.scaler = StandardScaler()
             self.features_scaled = self.scaler.fit_transform(features_array)
             
-            logger.info(f"Features scaled using StandardScaler")
+            logger.info(f"Features scaled using StandardScaler (used by DBSCAN)")
             logger.info(f"  - Mean: [{self.features_scaled.mean(axis=0)}]")
             logger.info(f"  - Std: [{self.features_scaled.std(axis=0)}]")
-            
+
+            self.features_hypocenter = self.to_hypocenter_km(
+                features_array[:, 0], features_array[:, 1], features_array[:, 3]
+            )
+            logger.info(f"Hypocenter features (x, y, z in km) prepared for HDBSCAN")
+
             return True
         
         except Exception as e:
@@ -224,36 +287,118 @@ class HDBSCANEarthquakeClusterer:
             logger.error(f"Error running DBSCAN: {e}")
             return False
     
+    def _fit_hdbscan(self, min_cluster_size: int, min_samples: int) -> Tuple[hdbscan.HDBSCAN, Dict]:
+        clusterer = hdbscan.HDBSCAN(
+            min_cluster_size=min_cluster_size,
+            min_samples=min_samples,
+            cluster_selection_method='eom',
+        )
+        labels = clusterer.fit_predict(self.features_hypocenter)
+        n_clusters = int(labels.max() + 1)
+        noise_ratio = float(np.mean(labels == -1))
+        dbcv = (
+            float(validity_index(self.features_hypocenter, labels, metric='euclidean'))
+            if n_clusters >= 2 else float('nan')
+        )
+        stats = {
+            'min_cluster_size': int(min_cluster_size),
+            'min_samples': int(min_samples),
+            'n_clusters': n_clusters,
+            'noise_ratio': noise_ratio,
+            'dbcv': dbcv,
+        }
+        return clusterer, stats
+
+    def _tune_hdbscan(self) -> Tuple[hdbscan.HDBSCAN, Dict]:
+        best = None
+        self.hdbscan_tuning_results = []
+        for mcs in self.hdbscan_param_grid['min_cluster_size']:
+            for ms in self.hdbscan_param_grid['min_samples']:
+                clusterer, stats = self._fit_hdbscan(mcs, ms)
+                stats['eligible'] = bool(
+                    stats['n_clusters'] >= 2
+                    and not np.isnan(stats['dbcv'])
+                    and stats['noise_ratio'] <= self.max_noise_ratio
+                )
+                self.hdbscan_tuning_results.append(stats)
+                logger.info(
+                    f"  [tune] mcs={mcs:3d} ms={ms:3d} -> clusters={stats['n_clusters']:3d} "
+                    f"noise={stats['noise_ratio']:6.1%} DBCV={stats['dbcv']:.4f}"
+                    f"{'' if stats['eligible'] else '  (rejected)'}"
+                )
+                if stats['eligible'] and (best is None or stats['dbcv'] > best[1]['dbcv']):
+                    best = (clusterer, stats)
+
+        if best is None:
+            logger.warning(
+                f"No candidate met noise ratio <= {self.max_noise_ratio:.0%}; "
+                f"falling back to the lowest-noise candidate"
+            )
+            fallback = min(self.hdbscan_tuning_results, key=lambda s: s['noise_ratio'])
+            best = self._fit_hdbscan(fallback['min_cluster_size'], fallback['min_samples'])
+        return best
+
+    def _assign_border_points(self, labels: np.ndarray, min_samples: int) -> np.ndarray:
+        from sklearn.neighbors import NearestNeighbors
+
+        border = labels.copy()
+        clustered = np.where(labels >= 0)[0]
+        noise = np.where(labels == -1)[0]
+        if len(clustered) == 0 or len(noise) == 0:
+            return border
+
+        core_dist = (
+            NearestNeighbors(n_neighbors=min_samples)
+            .fit(self.features_hypocenter)
+            .kneighbors(self.features_hypocenter[clustered])[0][:, -1]
+        )
+        dist, idx = (
+            NearestNeighbors(n_neighbors=1)
+            .fit(self.features_hypocenter[clustered])
+            .kneighbors(self.features_hypocenter[noise])
+        )
+        reachable = dist[:, 0] <= core_dist[idx[:, 0]]
+        border[noise[reachable]] = labels[clustered[idx[reachable, 0]]]
+        return border
+
     def run_hdbscan(self) -> bool:
         try:
-            logger.info(f"Running HDBSCAN clustering...")
-            logger.info(f"  Parameters: min_cluster_size={self.hdbscan_min_cluster_size}")
-            
-            if self.features_scaled is None:
+            logger.info(f"Running HDBSCAN clustering on 3D hypocenter coordinates (km)...")
+
+            if self.features_hypocenter is None:
                 logger.error(f"Features not prepared yet")
                 return False
-            
-            clusterer = hdbscan.HDBSCAN(min_cluster_size=self.hdbscan_min_cluster_size)
-            self.hdbscan_labels = clusterer.fit_predict(self.features_scaled)
+
+            if self.hdbscan_min_cluster_size and self.hdbscan_min_samples:
+                clusterer, stats = self._fit_hdbscan(self.hdbscan_min_cluster_size, self.hdbscan_min_samples)
+            else:
+                logger.info(f"  Tuning parameters (objective: max DBCV, noise <= {self.max_noise_ratio:.0%})")
+                clusterer, stats = self._tune_hdbscan()
+
+            self.hdbscan_min_cluster_size = stats['min_cluster_size']
+            self.hdbscan_min_samples = stats['min_samples']
+            self.hdbscan_labels = clusterer.labels_
             self.hdbscan_probs = clusterer.probabilities_
-            
-            n_clusters = len(set(self.hdbscan_labels)) - (1 if -1 in self.hdbscan_labels else 0)
-            n_noise = list(self.hdbscan_labels).count(-1)
-            
+            self.hdbscan_dbcv = stats['dbcv']
+            self.border_labels = self._assign_border_points(self.hdbscan_labels, self.hdbscan_min_samples)
+
+            labels = self.hdbscan_labels
+            n_clusters = int(labels.max() + 1)
+            n_noise = int(np.sum(labels == -1))
+            n_border = int(np.sum((labels == -1) & (self.border_labels >= 0)))
+            sizes = np.bincount(labels[labels >= 0]) if n_clusters else np.array([0])
+
             logger.info(f"HDBSCAN Results:")
+            logger.info(f"  - Selected: min_cluster_size={self.hdbscan_min_cluster_size}, min_samples={self.hdbscan_min_samples}")
             logger.info(f"  - Number of clusters: {n_clusters}")
-            logger.info(f"  - Number of noise points: {n_noise}")
-            logger.info(f"  - Cluster distribution:")
-            
-            for cluster_id in sorted(set(self.hdbscan_labels)):
-                count = list(self.hdbscan_labels).count(cluster_id)
-                if cluster_id == -1:
-                    logger.info(f"    - Noise: {count} points")
-                else:
-                    logger.info(f"    - Cluster {cluster_id}: {count} points")
-            
+            logger.info(f"  - Cluster size: min={sizes.min()}, median={int(np.median(sizes))}, max={sizes.max()}")
+            logger.info(f"  - Number of noise points: {n_noise} ({n_noise / len(labels):.1%})")
+            logger.info(f"  - Noise points reachable from a cluster (border): {n_border}")
+            logger.info(f"  - Remaining isolated noise after border assignment: {n_noise - n_border} "
+                        f"({(n_noise - n_border) / len(labels):.1%})")
+
             return True
-        
+
         except Exception as e:
             logger.error(f"Error running HDBSCAN: {e}")
             return False
@@ -262,7 +407,7 @@ class HDBSCANEarthquakeClusterer:
         try:
             logger.info("Computing clustering quality (DBCV)...")
 
-            if self.features_scaled is None or self.hdbscan_labels is None:
+            if self.features_hypocenter is None or self.hdbscan_labels is None:
                 logger.error("Features or HDBSCAN labels not available")
                 return None
 
@@ -275,7 +420,11 @@ class HDBSCANEarthquakeClusterer:
                 logger.warning("Not enough clusters to compute a meaningful DBCV score")
                 return None
 
-            score = float(validity_index(self.features_scaled.astype(np.float64), labels, metric='euclidean'))
+            score = self.hdbscan_dbcv
+            if score is None or np.isnan(score):
+                score = float(validity_index(self.features_hypocenter, labels, metric='euclidean'))
+
+            n_border = int(np.sum((labels == -1) & (self.border_labels >= 0))) if self.border_labels is not None else 0
 
             logger.info(
                 f"✓ DBCV score: {score:.4f} "
@@ -283,10 +432,17 @@ class HDBSCANEarthquakeClusterer:
             )
 
             return {
-                'dbcv_score': score,
+                'dbcv_score': float(score),
                 'n_clusters': n_clusters,
                 'n_noise': n_noise,
                 'total_records': total_records,
+                'n_border_assigned': n_border,
+                'min_cluster_size': int(self.hdbscan_min_cluster_size),
+                'min_samples': int(self.hdbscan_min_samples),
+                'feature_space': 'hypocenter_xyz_km',
+                'total_source_records': self.scope_stats.get('total_source_records'),
+                'excluded_out_of_scope': self.scope_stats.get('excluded_out_of_scope'),
+                'excluded_by_zone': self.scope_stats.get('excluded_by_zone', {}),
             }
 
         except Exception as e:
@@ -315,20 +471,44 @@ class HDBSCANEarthquakeClusterer:
                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            cursor.execute("""
+                ALTER TABLE clustering_quality_summary
+                    ADD COLUMN IF NOT EXISTS n_border_assigned INTEGER,
+                    ADD COLUMN IF NOT EXISTS min_cluster_size INTEGER,
+                    ADD COLUMN IF NOT EXISTS min_samples INTEGER,
+                    ADD COLUMN IF NOT EXISTS feature_space VARCHAR(50),
+                    ADD COLUMN IF NOT EXISTS total_source_records INTEGER,
+                    ADD COLUMN IF NOT EXISTS excluded_out_of_scope INTEGER,
+                    ADD COLUMN IF NOT EXISTS excluded_by_zone JSONB
+            """)
 
             cursor.execute(
                 """
                 INSERT INTO clustering_quality_summary
-                    (algorithm, dbcv_score, n_clusters, n_noise, total_records)
-                VALUES ('hdbscan', %s, %s, %s, %s)
+                    (algorithm, dbcv_score, n_clusters, n_noise, total_records,
+                     n_border_assigned, min_cluster_size, min_samples, feature_space,
+                     total_source_records, excluded_out_of_scope, excluded_by_zone)
+                VALUES ('hdbscan', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
                 ON CONFLICT (algorithm) DO UPDATE SET
                     dbcv_score = EXCLUDED.dbcv_score,
                     n_clusters = EXCLUDED.n_clusters,
                     n_noise = EXCLUDED.n_noise,
                     total_records = EXCLUDED.total_records,
+                    n_border_assigned = EXCLUDED.n_border_assigned,
+                    min_cluster_size = EXCLUDED.min_cluster_size,
+                    min_samples = EXCLUDED.min_samples,
+                    feature_space = EXCLUDED.feature_space,
+                    total_source_records = EXCLUDED.total_source_records,
+                    excluded_out_of_scope = EXCLUDED.excluded_out_of_scope,
+                    excluded_by_zone = EXCLUDED.excluded_by_zone,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (quality['dbcv_score'], quality['n_clusters'], quality['n_noise'], quality['total_records']),
+                (
+                    quality['dbcv_score'], quality['n_clusters'], quality['n_noise'], quality['total_records'],
+                    quality.get('n_border_assigned'), quality.get('min_cluster_size'), quality.get('min_samples'),
+                    quality.get('feature_space'), quality.get('total_source_records'),
+                    quality.get('excluded_out_of_scope'), json.dumps(quality.get('excluded_by_zone', {})),
+                ),
             )
 
             conn.commit()
@@ -386,6 +566,7 @@ class HDBSCANEarthquakeClusterer:
                     magnitude FLOAT8,
                     depth FLOAT8,
                     cluster_id INT,
+                    border_cluster_id INT,
                     hdbscan_probability FLOAT8,
                     geometry geometry(POINT, {self.srid}),
                     clustering_timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -519,6 +700,7 @@ class HDBSCANEarthquakeClusterer:
             data_to_insert = []
             for idx, row_dict in enumerate(raw_data_dicts):
                 cluster_id = int(self.hdbscan_labels[idx])
+                border_cluster_id = int(self.border_labels[idx])
                 probability = float(self.hdbscan_probs[idx])
                 
                 earthquake_id = str(row_dict['id'])
@@ -543,13 +725,14 @@ class HDBSCANEarthquakeClusterer:
                     magnitude,
                     depth,
                     cluster_id,
+                    border_cluster_id,
                     probability,
                     geometry_wkt
                 ))
-            
+
             insert_query = """
-                INSERT INTO earthquakes_hdbscan_clusters 
-                (id, datetime, latitude, longitude, magnitude, depth, cluster_id, hdbscan_probability, geometry)
+                INSERT INTO earthquakes_hdbscan_clusters
+                (id, datetime, latitude, longitude, magnitude, depth, cluster_id, border_cluster_id, hdbscan_probability, geometry)
                 VALUES %s
                 ON CONFLICT (id) DO NOTHING
             """
@@ -627,15 +810,18 @@ class HDBSCANEarthquakeClusterer:
             logger.error(f"Error generating summary statistics: {e}")
             return {}
     
-    def assign_risk_level(self, magnitude: float, depth: float, cluster_size: int) -> str:
-        cluster_score = min(10, np.log10(max(1, cluster_size)) * 2.0)
-        
-        magnitude_score = max(0, min(10, (magnitude - 3.0) / 1.2))
-        
-        depth_score = max(0, min(10, (300 - depth) / 30))
-        
-        risk_score = (cluster_score * 0.35) + (magnitude_score * 0.35) + (depth_score * 0.30)
-        
+    def effective_magnitude(self, magnitude: float, depth: float, cluster_activity: float) -> float:
+        if depth < 60:
+            depth_adj = self.DEPTH_ADJUSTMENT['shallow']
+        elif depth <= 300:
+            depth_adj = self.DEPTH_ADJUSTMENT['intermediate']
+        else:
+            depth_adj = self.DEPTH_ADJUSTMENT['deep']
+        return magnitude + depth_adj + self.MAX_CLUSTER_ADJUSTMENT * cluster_activity
+
+    def assign_risk_level(self, magnitude: float, depth: float, cluster_activity: float) -> str:
+        risk_score = self.effective_magnitude(magnitude, depth, cluster_activity)
+
         if risk_score >= self.RISK_THRESHOLDS['VERY_HIGH']['score_min']:
             return 'VERY_HIGH'
         elif risk_score >= self.RISK_THRESHOLDS['HIGH']['score_min']:
@@ -671,23 +857,32 @@ class HDBSCANEarthquakeClusterer:
                 logger.info("✓ Column risk_label added")
             
             cursor.execute("""
-                SELECT id, magnitude, depth, cluster_id
+                SELECT id, magnitude, depth, cluster_id,
+                       COALESCE(border_cluster_id, cluster_id) AS activity_cluster_id
                 FROM earthquakes_hdbscan_clusters
                 ORDER BY cluster_id
             """)
             rows = cursor.fetchall()
-            
+
             if not rows:
                 logger.warning("No HDBSCAN clusters to assign risk labels")
                 return False
-            
-            cluster_sizes = {}
-            for row in rows:
-                cluster_id = row[3]
-                if cluster_id not in cluster_sizes:
-                    cluster_sizes[cluster_id] = 0
-                cluster_sizes[cluster_id] += 1
-            
+
+            from collections import Counter
+            cluster_sizes = Counter(row[4] for row in rows if row[4] is not None and row[4] >= 0)
+            if cluster_sizes:
+                log_min = np.log10(min(cluster_sizes.values()))
+                log_max = np.log10(max(cluster_sizes.values()))
+            else:
+                log_min = log_max = 0.0
+
+            def cluster_activity(activity_cluster_id) -> float:
+                if activity_cluster_id is None or activity_cluster_id < 0:
+                    return 0.0
+                if log_max == log_min:
+                    return 1.0
+                return float((np.log10(cluster_sizes[activity_cluster_id]) - log_min) / (log_max - log_min))
+
             risk_labels = []
             risk_labels_with_cluster = []
             for row in rows:
@@ -695,9 +890,8 @@ class HDBSCANEarthquakeClusterer:
                 magnitude = row[1]
                 depth = row[2]
                 cluster_id = row[3]
-                cluster_size = cluster_sizes.get(cluster_id, 1)
 
-                risk_label = self.assign_risk_level(magnitude, depth, cluster_size)
+                risk_label = self.assign_risk_level(magnitude, depth, cluster_activity(row[4]))
                 risk_labels.append((risk_label, earthquake_id))
                 risk_labels_with_cluster.append((risk_label, cluster_id))
 
@@ -902,7 +1096,7 @@ def run_earthquake_clustering(**context) -> Dict:
         postgres_db='seismo_sphere',
         dbscan_eps=0.5,
         dbscan_min_samples=5,
-        hdbscan_min_cluster_size=10,
+        max_noise_ratio=0.35,
         srid=4326,
         batch_size=1000
     )

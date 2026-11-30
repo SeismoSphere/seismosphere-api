@@ -1,8 +1,6 @@
 from __future__ import annotations
-
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
 import os
 import polars as pl
 import psycopg2
@@ -203,8 +201,10 @@ class EarthquakeService:
         return matrices
 
     def _fetch_clustering_quality(self) -> Optional[Dict[str, Any]]:
+        # SELECT * so the endpoint keeps working on tables created before the
+        # newer columns (n_border_assigned, excluded_out_of_scope, ...) existed.
         query = """
-            SELECT algorithm, dbcv_score, n_clusters, n_noise, total_records, updated_at
+            SELECT *
             FROM clustering_quality_summary
             WHERE algorithm = 'hdbscan'
         """
@@ -214,22 +214,24 @@ class EarthquakeService:
                 with conn.cursor() as cur:
                     cur.execute(query)
                     row = cur.fetchone()
+                    columns = [desc[0] for desc in cur.description] if row else []
         except Exception:
             return None
 
         if not row:
             return None
 
-        algorithm, dbcv_score, n_clusters, n_noise, total_records, updated_at = row
+        record = dict(zip(columns, row))
+        record.pop("id", None)
+        updated_at = record.get("updated_at")
+        if hasattr(updated_at, "isoformat"):
+            record["updated_at"] = updated_at.isoformat()
 
-        return {
-            "algorithm": algorithm,
-            "dbcv_score": dbcv_score,
-            "n_clusters": n_clusters,
-            "n_noise": n_noise,
-            "total_records": total_records,
-            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
-        }
+        n_noise = record.get("n_noise") or 0
+        total_records = record.get("total_records") or 0
+        record["noise_ratio"] = (n_noise / total_records) if total_records else None
+
+        return record
 
     def get_summary(self, dataset: str = "processed") -> Dict[str, Any]:
         frame = self._load_dataset(dataset)

@@ -39,7 +39,6 @@ class PolarsEarthquakePreprocessor:
             'database': postgres_db
         }
         
-        # MinIO configuration
         self.minio_client = Minio(
             minio_endpoint,
             access_key=minio_access_key,
@@ -167,17 +166,6 @@ class PolarsEarthquakePreprocessor:
             
             logger.info("   Classifying seismic zones...")
             def classify_zone(lat: float, lon: float) -> str:
-                """Classify earthquake location into seismic zones.
-
-                Ring of Fire boxes are kept tight to the actual island-arc
-                geography (checked most-specific-first) so they don't spill
-                into inland continental China/Mongolia/Central Asia, which is
-                seismically driven by India-Eurasia collision tectonics
-                (Alpide belt), not Pacific plate subduction. A wide
-                lon[100,150]/lat[25,45] box previously misclassified the
-                Sichuan-Yunnan seismic belt (~100-105E, 26-32N) as
-                "Japan-Kuril Arc" purely by rectangular coincidence.
-                """
                 if 100 <= lon <= 150 and -10 <= lat <= -5:
                     return "Java Trench"
                 if 100 <= lon <= 150 and -5 < lat <= 10:
@@ -189,7 +177,6 @@ class PolarsEarthquakePreprocessor:
                 if lon >= 150 and 30 <= lat <= 55:
                     return "Kamchatka-Aleutian Arc"
 
-                # Continental collision / other zones (not Ring of Fire)
                 if 90 <= lon < 100 and -5 <= lat <= 30:
                     return "Myanmar-Andaman Arc"
                 if 60 <= lon < 90:
@@ -412,40 +399,33 @@ class PolarsEarthquakePreprocessor:
             logger.info("EARTHQUAKE DATA PREPROCESSING PIPELINE - START")
             logger.info("=" * 80)
             
-            # Step 1: Load raw data from Parquet (Raw Lake)
             logger.info("\n[STEP 1/6] Loading raw data...")
             df = self.load_raw_data()
             if df is None or len(df) == 0:
                 logger.error("FAILED: No data to process")
                 return False
             
-            # Step 2: Clean data (replace place='None'/'NULL' with 'Unknown Location')
             logger.info("\n[STEP 2/6] Data cleaning...")
             df_cleaned = self.clean_data(df)
             if len(df_cleaned) == 0:
                 logger.error("FAILED: No data after cleaning")
                 return False
             
-            # Step 3: Reduce duplicates
             logger.info("\n[STEP 3/6] Deduplication...")
             df_reduced = self.reduce_data(df_cleaned)
             
-            # Step 4: Add spatial features (CORE PREPROCESSING)
             logger.info("\n[STEP 4/6] Spatial feature engineering...")
             df_spatial = self.add_spatial_features(df_reduced)
             
-            # Step 5: Save to local parquet (backup)
             logger.info("\n[STEP 5/6] Saving to local storage...")
             if not self.save_to_parquet(df_spatial):
                 logger.error("FAILED: Could not save local parquet")
                 return False
             
-            # Step 6: Upload to MinIO (processed_earthquake_data storage)
             logger.info("\n[STEP 6/6] Uploading to MinIO object storage...")
             if not self.save_to_minio(df_spatial):
                 logger.warning("WARNING: Failed to upload to MinIO, but local parquet saved")
             
-            # Step 7: Transform and load to PostgreSQL Warehouse (PostGIS)
             logger.info("\n[STEP 7/7] Loading to PostgreSQL Warehouse (PostGIS)...")
             if not self.insert_to_postgres(df_spatial):
                 logger.warning("WARNING: Failed to insert to PostgreSQL, but files saved to MinIO")
