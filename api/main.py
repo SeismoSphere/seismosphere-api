@@ -1,6 +1,5 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-
 from api.routers.health import router as health_router
 from api.routers.earthquakes import router as earthquakes_router
 from api.routers.pipeline import router as pipeline_router

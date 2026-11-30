@@ -1,5 +1,4 @@
 from fastapi import APIRouter, HTTPException, Query
-
 from api.services.earthquake_service import EarthquakeService
 
 router = APIRouter(tags=["earthquakes"])

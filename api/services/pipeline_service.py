@@ -1,10 +1,7 @@
 from __future__ import annotations
-
-import os
 from typing import Any, Dict
-
+import os
 import requests
-
 
 class PipelineService:
     def __init__(self) -> None:
